@@ -1,14 +1,16 @@
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies.auth import get_current_admin_user
+from app.api.dependencies.auth import bearer_scheme, get_current_admin_user
 from app.db.session import get_db_session
 from app.models.content import (
     About,
     Blog,
+    Certificate,
     Education,
     Experience,
     Project,
@@ -17,6 +19,7 @@ from app.models.content import (
     Testimonial,
 )
 from app.models.user import User
+from app.repositories.content import get_visible_record, list_visible_records
 from app.repositories.crud import (
     create_record,
     delete_record,
@@ -30,6 +33,9 @@ from app.schemas.content import (
     BlogCreate,
     BlogResponse,
     BlogUpdate,
+    CertificateCreate,
+    CertificateResponse,
+    CertificateUpdate,
     EducationCreate,
     EducationResponse,
     EducationUpdate,
@@ -55,6 +61,25 @@ router = APIRouter(tags=["content"])
 
 SessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 AdminDep = Annotated[User, Depends(get_current_admin_user)]
+
+
+async def can_view_drafts(
+    response: Response,
+    session: SessionDep,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+) -> bool:
+    # The portfolio and CMS use the same URLs. Never cache a draft or stale publication state.
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Vary"] = "Authorization"
+    if credentials is None:
+        return False
+    await get_current_admin_user(credentials, session)
+    return True
+
+
+DraftAccess = Annotated[bool, Depends(can_view_drafts)]
+# FastAPI adds the bearer requirement. Document anonymous reads as an alternative.
+OPTIONAL_AUTH = {"security": [{}]}
 
 
 def not_found(resource: str) -> HTTPException:
@@ -154,14 +179,16 @@ async def delete_skill(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/projects", response_model=list[ProjectResponse])
-async def list_projects(session: SessionDep) -> list[Project]:
-    return await list_records(session, Project, order_by=Project.display_order)
+@router.get("/projects", response_model=list[ProjectResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_projects(session: SessionDep, drafts: DraftAccess) -> list[Project]:
+    return await list_visible_records(
+        session, Project, order_by=Project.display_order, include_drafts=drafts
+    )
 
 
-@router.get("/projects/{project_id}", response_model=ProjectResponse)
-async def get_project(project_id: int, session: SessionDep) -> Project:
-    project = await get_record(session, Project, project_id)
+@router.get("/projects/{project_id}", response_model=ProjectResponse, openapi_extra=OPTIONAL_AUTH)
+async def get_project(project_id: int, session: SessionDep, drafts: DraftAccess) -> Project:
+    project = await get_visible_record(session, Project, project_id, include_drafts=drafts)
     if project is None:
         raise not_found("Project")
     return project
@@ -210,14 +237,16 @@ async def delete_project(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/blogs", response_model=list[BlogResponse])
-async def list_blogs(session: SessionDep) -> list[Blog]:
-    return await list_records(session, Blog, order_by=Blog.created_at.desc())
+@router.get("/blogs", response_model=list[BlogResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_blogs(session: SessionDep, drafts: DraftAccess) -> list[Blog]:
+    return await list_visible_records(
+        session, Blog, order_by=Blog.created_at.desc(), include_drafts=drafts
+    )
 
 
-@router.get("/blogs/{blog_id}", response_model=BlogResponse)
-async def get_blog(blog_id: int, session: SessionDep) -> Blog:
-    blog = await get_record(session, Blog, blog_id)
+@router.get("/blogs/{blog_id}", response_model=BlogResponse, openapi_extra=OPTIONAL_AUTH)
+async def get_blog(blog_id: int, session: SessionDep, drafts: DraftAccess) -> Blog:
+    blog = await get_visible_record(session, Blog, blog_id, include_drafts=drafts)
     if blog is None:
         raise not_found("Blog")
     return blog
@@ -361,14 +390,82 @@ async def delete_education(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/testimonials", response_model=list[TestimonialResponse])
-async def list_testimonials(session: SessionDep) -> list[Testimonial]:
-    return await list_records(session, Testimonial, order_by=Testimonial.display_order)
+@router.get("/certificates", response_model=list[CertificateResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_certificates(session: SessionDep, drafts: DraftAccess) -> list[Certificate]:
+    return await list_visible_records(
+        session, Certificate, order_by=Certificate.display_order, include_drafts=drafts
+    )
 
 
-@router.get("/testimonials/{testimonial_id}", response_model=TestimonialResponse)
-async def get_testimonial(testimonial_id: int, session: SessionDep) -> Testimonial:
-    testimonial = await get_record(session, Testimonial, testimonial_id)
+@router.get(
+    "/certificates/{certificate_id}",
+    response_model=CertificateResponse,
+    openapi_extra=OPTIONAL_AUTH,
+)
+async def get_certificate(
+    certificate_id: int, session: SessionDep, drafts: DraftAccess
+) -> Certificate:
+    certificate = await get_visible_record(
+        session, Certificate, certificate_id, include_drafts=drafts
+    )
+    if certificate is None:
+        raise not_found("Certificate")
+    return certificate
+
+
+@router.post("/certificates", response_model=CertificateResponse, status_code=status.HTTP_201_CREATED)
+async def create_certificate(
+    payload: CertificateCreate,
+    session: SessionDep,
+    _current_user: AdminDep,
+) -> Certificate:
+    return await create_record(session, Certificate, payload.model_dump())
+
+
+@router.put("/certificates/{certificate_id}", response_model=CertificateResponse)
+async def update_certificate(
+    certificate_id: int,
+    payload: CertificateUpdate,
+    session: SessionDep,
+    _current_user: AdminDep,
+) -> Certificate:
+    certificate = await get_record(session, Certificate, certificate_id)
+    if certificate is None:
+        raise not_found("Certificate")
+    return await update_record(session, certificate, update_payload(payload))
+
+
+@router.delete("/certificates/{certificate_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_certificate(
+    certificate_id: int,
+    session: SessionDep,
+    _current_user: AdminDep,
+) -> Response:
+    certificate = await get_record(session, Certificate, certificate_id)
+    if certificate is None:
+        raise not_found("Certificate")
+    await delete_record(session, certificate)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/testimonials", response_model=list[TestimonialResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_testimonials(session: SessionDep, drafts: DraftAccess) -> list[Testimonial]:
+    return await list_visible_records(
+        session, Testimonial, order_by=Testimonial.display_order, include_drafts=drafts
+    )
+
+
+@router.get(
+    "/testimonials/{testimonial_id}",
+    response_model=TestimonialResponse,
+    openapi_extra=OPTIONAL_AUTH,
+)
+async def get_testimonial(
+    testimonial_id: int, session: SessionDep, drafts: DraftAccess
+) -> Testimonial:
+    testimonial = await get_visible_record(
+        session, Testimonial, testimonial_id, include_drafts=drafts
+    )
     if testimonial is None:
         raise not_found("Testimonial")
     return testimonial
@@ -413,14 +510,16 @@ async def delete_testimonial(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/services", response_model=list[ServiceResponse])
-async def list_services(session: SessionDep) -> list[Service]:
-    return await list_records(session, Service, order_by=Service.display_order)
+@router.get("/services", response_model=list[ServiceResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_services(session: SessionDep, drafts: DraftAccess) -> list[Service]:
+    return await list_visible_records(
+        session, Service, order_by=Service.display_order, include_drafts=drafts
+    )
 
 
-@router.get("/services/{service_id}", response_model=ServiceResponse)
-async def get_service(service_id: int, session: SessionDep) -> Service:
-    service = await get_record(session, Service, service_id)
+@router.get("/services/{service_id}", response_model=ServiceResponse, openapi_extra=OPTIONAL_AUTH)
+async def get_service(service_id: int, session: SessionDep, drafts: DraftAccess) -> Service:
+    service = await get_visible_record(session, Service, service_id, include_drafts=drafts)
     if service is None:
         raise not_found("Service")
     return service

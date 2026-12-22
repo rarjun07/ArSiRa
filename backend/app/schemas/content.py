@@ -202,6 +202,36 @@ class EducationResponse(EducationBase, TimestampedResponse):
     pass
 
 
+class CertificateBase(BaseModel):
+    title: str = Field(min_length=2, max_length=160)
+    issuer: str = Field(min_length=2, max_length=180)
+    issue_date: str = Field(min_length=2, max_length=40)
+    description: str | None = None
+    image_url: str | None = Field(default=None, max_length=500)
+    credential_url: str | None = Field(default=None, max_length=500)
+    display_order: int = 0
+    is_published: bool = True
+
+
+class CertificateCreate(CertificateBase):
+    pass
+
+
+class CertificateUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=160)
+    issuer: str | None = Field(default=None, min_length=2, max_length=180)
+    issue_date: str | None = Field(default=None, min_length=2, max_length=40)
+    description: str | None = None
+    image_url: str | None = Field(default=None, max_length=500)
+    credential_url: str | None = Field(default=None, max_length=500)
+    display_order: int | None = None
+    is_published: bool | None = None
+
+
+class CertificateResponse(CertificateBase, TimestampedResponse):
+    pass
+
+
 class TestimonialBase(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     role: str | None = Field(default=None, max_length=160)

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, func
+from sqlalchemy import Boolean, DateTime, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -22,4 +22,4 @@ class User(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
-
+    auth_version: Mapped[int] = mapped_column(default=0, server_default=text("0"))

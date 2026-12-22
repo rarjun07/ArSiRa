@@ -1,8 +1,12 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.api.health import router as health_router
+from app.api.v1.auth import login, refresh_token
 from app.api.v1.auth import router as auth_router
 from app.api.v1.contact import router as contact_router
 from app.api.v1.content import router as content_router
@@ -18,6 +22,24 @@ def create_app() -> FastAPI:
         debug=settings.debug,
         version="0.1.0",
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> Response:
+        if request.scope.get("endpoint") in (login, refresh_token):
+            # Validation errors can contain the entire submitted credentials object.
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "detail": [
+                        {
+                            "loc": ["body"],
+                            "msg": "Invalid authentication request.",
+                            "type": "value_error",
+                        }
+                    ]
+                },
+            )
+        return await request_validation_exception_handler(request, exc)
 
     app.add_middleware(
         CORSMiddleware,

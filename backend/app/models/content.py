@@ -105,6 +105,20 @@ class Education(Base, TimestampMixin):
     display_order: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class Certificate(Base, TimestampMixin):
+    __tablename__ = "certificates"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    title: Mapped[str] = mapped_column(String(160), index=True)
+    issuer: Mapped[str] = mapped_column(String(180), index=True)
+    issue_date: Mapped[str] = mapped_column(String(40))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    credential_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    display_order: Mapped[int] = mapped_column(Integer, default=0)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
 class Testimonial(Base, TimestampMixin):
     __tablename__ = "testimonials"
 

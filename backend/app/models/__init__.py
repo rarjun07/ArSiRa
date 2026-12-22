@@ -1,8 +1,15 @@
 """SQLAlchemy models."""
 
+from app.models.auth_session import (
+    AuthRateLimitBucket,
+    AuthRateLimitCapacity,
+    AuthSession,
+    RefreshTokenRecord,
+)
 from app.models.content import (
     About,
     Blog,
+    Certificate,
     Education,
     Experience,
     Project,
@@ -16,12 +23,17 @@ from app.models.user import User
 
 __all__ = [
     "About",
+    "AuthRateLimitBucket",
+    "AuthRateLimitCapacity",
+    "AuthSession",
     "Blog",
+    "Certificate",
     "Education",
     "Experience",
     "Media",
     "Message",
     "Project",
+    "RefreshTokenRecord",
     "Service",
     "Skill",
     "Testimonial",
