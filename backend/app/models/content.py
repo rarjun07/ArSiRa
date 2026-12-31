@@ -1,6 +1,17 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -18,8 +29,18 @@ class TimestampMixin:
 
 class About(Base, TimestampMixin):
     __tablename__ = "about"
+    __table_args__ = (
+        CheckConstraint("singleton_key = 1", name="ck_about_singleton_key_one"),
+        UniqueConstraint("singleton_key", name="uq_about_singleton_key"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    singleton_key: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
     headline: Mapped[str] = mapped_column(String(160))
     summary: Mapped[str] = mapped_column(Text)
     bio: Mapped[str | None] = mapped_column(Text, nullable=True)

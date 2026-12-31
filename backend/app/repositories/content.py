@@ -1,6 +1,6 @@
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.content import Blog, Certificate, Project, Service, Testimonial
@@ -21,10 +21,14 @@ async def list_visible_records(
     *,
     order_by: Any,
     include_drafts: bool = False,
-) -> list[Content]:
-    query = _visible_content(model, include_drafts=include_drafts).order_by(order_by)
-    result = await session.execute(query)
-    return list(result.scalars().all())
+    page: int,
+    page_size: int,
+) -> tuple[list[Content], int]:
+    visible = _visible_content(model, include_drafts=include_drafts)
+    total = await session.scalar(select(func.count()).select_from(visible.subquery()))
+    query = visible.order_by(order_by, model.id)
+    result = await session.execute(query.limit(page_size).offset((page - 1) * page_size))
+    return list(result.scalars().all()), int(total or 0)
 
 
 async def get_visible_record(

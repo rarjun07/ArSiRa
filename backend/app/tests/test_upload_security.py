@@ -267,7 +267,7 @@ def test_requires_active_admin(
     )
 
 
-@pytest.mark.parametrize("operation", ["flush", "refresh", "commit"])
+@pytest.mark.parametrize("operation", ["flush", "refresh"])
 @pytest.mark.parametrize("rollback_fails", [False, True])
 def test_metadata_failure_rolls_back_and_removes_only_new_file(
     client: TestClient, session: Mock, tmp_path: Path, operation: str, rollback_fails: bool
@@ -283,8 +283,33 @@ def test_metadata_failure_rolls_back_and_removes_only_new_file(
     assert response.status_code == 500
     assert response.json() == {"detail": "Unable to save image metadata."}
     session.rollback.assert_awaited_once_with()
+    session.commit.assert_not_awaited()
     assert list(tmp_path.iterdir()) == [existing]
     assert existing.read_bytes() == b"original"
+
+
+def test_commit_acknowledgement_failure_keeps_file_that_may_be_referenced(
+    client: TestClient, session: Mock, tmp_path: Path
+) -> None:
+    persisted: list[Media] = []
+
+    async def commit_then_lose_acknowledgement() -> None:
+        # Simulate the database commit taking effect before the client sees an error.
+        persisted.append(session.add.call_args.args[0])
+        raise RuntimeError("commit acknowledgement lost")
+
+    session.commit.side_effect = commit_then_lose_acknowledgement
+    response = post(client, image_bytes("JPEG"))
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Unable to confirm image metadata save."}
+    session.rollback.assert_awaited_once_with()
+    assert len(persisted) == 1
+    media = persisted[0]
+    stored_file = tmp_path / media.file_name
+    assert media.storage_path == str(stored_file)
+    assert stored_file.is_file()
+    assert stored_file.stat().st_size == media.file_size
 
 
 @pytest.mark.parametrize("rollback_fails", [False, True])
@@ -295,7 +320,7 @@ def test_cleanup_failure_preserves_metadata_error(
     monkeypatch: pytest.MonkeyPatch,
     rollback_fails: bool,
 ) -> None:
-    session.commit.side_effect = RuntimeError("private database details")
+    session.flush.side_effect = RuntimeError("private database details")
     if rollback_fails:
         session.rollback.side_effect = RuntimeError("private rollback details")
     cleanup = Mock(side_effect=OSError(f"cannot delete {tmp_path}"))
@@ -306,6 +331,7 @@ def test_cleanup_failure_preserves_metadata_error(
     assert response.status_code == 500
     assert response.json() == {"detail": "Unable to save image metadata."}
     session.rollback.assert_awaited_once_with()
+    session.commit.assert_not_awaited()
     cleanup.assert_called_once_with(tmp_path / session.add.call_args.args[0].file_name)
 
 

@@ -4,6 +4,8 @@ from uuid import uuid4
 
 from fastapi import HTTPException, UploadFile, status
 from PIL import Image, ImageSequence, UnidentifiedImageError
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
@@ -148,3 +150,67 @@ async def save_image(file: UploadFile) -> tuple[str, str, int]:
         return await run_in_threadpool(store_image, data, extension)
     except OSError:
         raise HTTPException(500, "Unable to store image.") from None
+
+
+def validate_pdf_metadata(file: UploadFile) -> None:
+    name = file.filename or ""
+    if (
+        not name
+        or len(name) > 255
+        or not name.isprintable()
+        or any(char in name for char in "/\\:")
+    ):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid PDF filename.")
+    if file.content_type != "application/pdf" or Path(name).suffix.lower() != ".pdf":
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            "Expected a .pdf file with application/pdf content type.",
+        )
+
+
+def validate_pdf(data: bytes) -> None:
+    if not data:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "PDF is empty.")
+    if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-1024:]:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "File content is not a complete PDF.")
+    try:
+        document = PdfReader(BytesIO(data), strict=True)
+        if document.is_encrypted or len(document.pages) < 1:
+            raise ValueError("PDF must be readable, unencrypted, and contain at least one page.")
+    except (PdfReadError, ValueError, OSError, IndexError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "PDF is malformed or cannot be opened.") from exc
+    except Exception as exc:
+        # Parser exceptions vary for corrupt untrusted input; do not expose their contents.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "PDF is malformed or cannot be opened.") from exc
+
+
+def store_pdf(data: bytes) -> tuple[str, str, int]:
+    name = f"{uuid4().hex}.pdf"
+    destination = upload_directory() / name
+    output = destination.open("xb")
+    try:
+        with output:
+            if output.write(data) != len(data):
+                raise OSError("Incomplete PDF write")
+    except BaseException:
+        remove_upload(destination)
+        raise
+    return name, str(destination), len(data)
+
+
+async def save_pdf(file: UploadFile) -> tuple[str, str, int]:
+    try:
+        try:
+            validate_pdf_metadata(file)
+            data = await file.read(settings.resume_max_upload_size_bytes + 1)
+        finally:
+            await file.close()
+        if len(data) > settings.resume_max_upload_size_bytes:
+            raise HTTPException(
+                status.HTTP_413_CONTENT_TOO_LARGE,
+                "PDF exceeds the configured upload size limit.",
+            )
+        await run_in_threadpool(validate_pdf, data)
+        return await run_in_threadpool(store_pdf, data)
+    except OSError:
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Unable to store PDF.") from None

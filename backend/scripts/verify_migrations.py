@@ -3,6 +3,7 @@
 import asyncio
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -138,11 +139,119 @@ def schema_dump(binaries, root, database):
         text=True,
     )
     # Recent pg_dump versions generate a different psql restriction key per dump.
-    return [
-        line
-        for line in result.stdout.splitlines()
-        if not line.startswith(("\\restrict ", "\\unrestrict "))
-    ]
+    return normalize_schema_dump(
+        [
+            line
+            for line in result.stdout.splitlines()
+            if not line.startswith(("\\restrict ", "\\unrestrict "))
+        ]
+    )
+
+
+def _split_table_definitions(body):
+    """Split CREATE TABLE items at commas outside nested expressions and strings."""
+    definitions = []
+    start = 0
+    depth = 0
+    quote = None
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(body) and body[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and depth == 0:
+            definitions.append(body[start:index].strip())
+            start = index + 1
+        index += 1
+    if quote is not None or depth != 0:
+        return None
+    tail = body[start:].strip()
+    if tail:
+        definitions.append(tail)
+    return definitions
+
+
+def _column_name(definition):
+    if re.match(
+        r"^(?:CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|CHECK\b|FOREIGN\s+KEY\b|EXCLUDE\b)",
+        definition,
+        re.IGNORECASE,
+    ):
+        return None
+    quoted = re.match(r'^"((?:[^\"]|"")*)"\s+', definition)
+    if quoted:
+        return quoted.group(1).replace('""', '"')
+    plain = re.match(r"^([A-Za-z_][A-Za-z0-9_$]*)\s+", definition)
+    return plain.group(1) if plain else False
+
+
+def normalize_schema_dump(lines):
+    """Ignore PostgreSQL's physical column order while retaining schema definitions.
+
+    Only column items inside CREATE TABLE statements are sorted. Their full SQL
+    definitions remain intact; constraints retain their relative order, and every
+    statement outside those blocks is preserved. A table block with an unrecognized
+    item is returned verbatim so the comparison fails closed instead of hiding it.
+    """
+    normalized = []
+    index = 0
+    while index < len(lines):
+        header = lines[index]
+        if not header.startswith("CREATE TABLE ") or not header.rstrip().endswith("("):
+            normalized.append(header)
+            index += 1
+            continue
+
+        end = index + 1
+        while end < len(lines) and lines[end].strip() != ");":
+            end += 1
+        if end == len(lines):
+            normalized.append(header)
+            index += 1
+            continue
+
+        definitions = _split_table_definitions("\n".join(lines[index + 1 : end]))
+        if not definitions:
+            normalized.extend(lines[index : end + 1])
+            index = end + 1
+            continue
+
+        columns = []
+        constraints = []
+        for definition in definitions:
+            name = _column_name(definition)
+            if name is False:
+                break
+            if name is None:
+                constraints.append(definition)
+            else:
+                columns.append((name, definition))
+        else:
+            ordered = [definition for _, definition in sorted(columns)] + constraints
+            normalized.append(header)
+            normalized.extend(
+                f"    {definition}{',' if item < len(ordered) - 1 else ''}"
+                for item, definition in enumerate(ordered)
+            )
+            normalized.append(lines[end])
+            index = end + 1
+            continue
+
+        normalized.extend(lines[index : end + 1])
+        index = end + 1
+    return normalized
 
 
 async def snapshot(root, database, revision, *, seed=False):

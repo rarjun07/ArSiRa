@@ -45,8 +45,12 @@ def password_pair():
 
 
 @pytest.fixture
-async def sessions(migrated):
+async def sessions(migrated, monkeypatch):
     engine = create_async_engine(migrated, hide_parameters=True)
+    async def allow_rate_limit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(auth, "enforce_auth_rate_limit", allow_rate_limit)
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
@@ -508,7 +512,7 @@ def test_access_expiration_clamped_to_short_deadline():
 
 
 @pytest.mark.parametrize(
-    "case, expected", [("missing", 401), ("password", 401), ("inactive", 403), ("ordinary", 403)]
+    "case, expected", [("missing", 401), ("password", 401), ("inactive", 401), ("ordinary", 401)]
 )
 async def test_denied_login_creates_nothing(case, expected, login, sessions, admin):
     if case in {"inactive", "ordinary"}:
@@ -532,8 +536,8 @@ async def test_denied_login_creates_nothing(case, expected, login, sessions, adm
     [
         ({"hashed_password": "changed"}, 401),
         ({"auth_version": 8}, 401),
-        ({"is_active": False}, 403),
-        ({"is_superuser": False}, 403),
+        ({"is_active": False}, 401),
+        ({"is_superuser": False}, 401),
         ({"username": "renamed"}, 401),
     ],
 )

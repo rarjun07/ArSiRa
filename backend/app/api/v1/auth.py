@@ -3,11 +3,11 @@ from contextlib import suppress
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies.auth import bearer_scheme, get_current_admin_user, require_superuser
+from app.api.dependencies.auth import bearer_scheme, get_current_admin_user
 from app.core.security import (
     decode_token,
     token_user_id,
@@ -18,6 +18,7 @@ from app.models.user import User
 from app.repositories.users import get_user_by_username_or_email
 from app.schemas.auth import LoginRequest, RefreshTokenRequest, TokenResponse
 from app.schemas.user import UserPublic
+from app.services.auth_rate_limits import enforce_auth_rate_limit
 from app.services.auth_sessions import prepare_login, revoke_auth_session, rotate_refresh_token
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -25,6 +26,19 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 SessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 CurrentAdminDep = Annotated[User, Depends(get_current_admin_user)]
 BearerDep = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)]
+
+
+def _rate_limit_session_id(raw_token: str, token_type: str) -> str | None:
+    """Use a stable signed session identity when available, without changing auth errors."""
+    try:
+        payload = decode_token(raw_token, expected_token_type=token_type)
+        claim = payload.get("sid")
+        if not isinstance(claim, str):
+            return None
+        session_id = UUID(claim)
+        return claim if str(session_id) == claim else None
+    except Exception:  # noqa: BLE001 - invalid tokens follow the authentication rejection path.
+        return None
 
 
 async def _authenticate_admin(credentials: LoginRequest, session: AsyncSession) -> User:
@@ -41,7 +55,7 @@ async def _authenticate_admin(credentials: LoginRequest, session: AsyncSession) 
     version = user.auth_version
     if not await to_thread(verify_password, credentials.password, verified_hash):
         raise invalid
-    _require_active_admin(user)
+    _require_active_admin(user, invalid)
 
     # Hold FOR SHARE until commit so account updates cannot race session issuance.
     current = await session.get(
@@ -53,26 +67,25 @@ async def _authenticate_admin(credentials: LoginRequest, session: AsyncSession) 
         or credentials.username not in (current.username, current.email)
     ):
         raise invalid
-    _require_active_admin(current)
+    _require_active_admin(current, invalid)
     if current.auth_version != version:
         raise invalid
     return current
 
 
-def _require_active_admin(user: User) -> None:
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Administrator access required.",
-        )
-    require_superuser(user)
+def _require_active_admin(user: User, invalid_credentials: HTTPException) -> None:
+    # Login must not reveal whether an existing account is inactive or non-admin.
+    if not user.is_active or not user.is_superuser:
+        raise invalid_credentials
 
 
 @router.post("/login", response_model=TokenResponse)
 async def login(
     credentials: LoginRequest,
     session: SessionDep,
+    request: Request,
 ) -> Response:
+    await enforce_auth_rate_limit("login", request, credentials.username)
     # The first lookup starts the request's transaction. No helper commits.
     try:
         user = await _authenticate_admin(credentials, session)
@@ -99,8 +112,14 @@ async def login(
 async def refresh_token(
     token_request: RefreshTokenRequest,
     session: SessionDep,
+    request: Request,
 ) -> Response:
     # Keep the signed identity and digest-based record in the same transaction.
+    await enforce_auth_rate_limit(
+        "refresh",
+        request,
+        _rate_limit_session_id(token_request.refresh_token, "refresh"),
+    )
     token_user_id(token_request.refresh_token, expected_token_type="refresh")
     try:
         result = await rotate_refresh_token(session, token_request.refresh_token)
@@ -131,7 +150,14 @@ async def refresh_token(
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(credentials: BearerDep, session: SessionDep) -> Response:
+async def logout(credentials: BearerDep, session: SessionDep, request: Request) -> Response:
+    await enforce_auth_rate_limit(
+        "logout",
+        request,
+        _rate_limit_session_id(credentials.credentials, "access")
+        if credentials is not None
+        else None,
+    )
     if credentials is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

@@ -33,6 +33,18 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
         "REFRESH_TOKEN_EXPIRE_DAYS",
         "AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS",
         "AUTH_RATE_LIMIT_CLEANUP_BATCH_SIZE",
+        "AUTH_LOGIN_IDENTIFIER_LIMIT",
+        "AUTH_LOGIN_IDENTIFIER_WINDOW_SECONDS",
+        "AUTH_LOGIN_CLIENT_LIMIT",
+        "AUTH_LOGIN_CLIENT_WINDOW_SECONDS",
+        "AUTH_REFRESH_SESSION_LIMIT",
+        "AUTH_REFRESH_SESSION_WINDOW_SECONDS",
+        "AUTH_REFRESH_CLIENT_LIMIT",
+        "AUTH_REFRESH_CLIENT_WINDOW_SECONDS",
+        "AUTH_LOGOUT_SESSION_LIMIT",
+        "AUTH_LOGOUT_SESSION_WINDOW_SECONDS",
+        "AUTH_LOGOUT_CLIENT_LIMIT",
+        "AUTH_LOGOUT_CLIENT_WINDOW_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
     config = Settings(_env_file=None, app_env="test", secret_key=token_urlsafe(48))
@@ -46,6 +58,7 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
 def test_production_rejects_unsafe_key(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("APP_ENV", " Production ")
     monkeypatch.setenv("DEBUG", "false")
+    monkeypatch.setenv("AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS", "10000")
     key = {
         "missing": None,
         "empty": "",
@@ -68,6 +81,11 @@ def test_production_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("SECRET_KEY", key)
     monkeypatch.setenv("DEBUG", "false")
+    monkeypatch.setenv("AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS", "10000")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira"
+    )
+    monkeypatch.setenv("CORS_ORIGINS", "https://cms.example.test,https://site.example.test")
     config = Settings(_env_file=None)
     if config.secret_key != key:
         pytest.fail("Configured signing key was replaced", pytrace=False)
@@ -76,12 +94,98 @@ def test_production_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.jwt_algorithm == "HS256"
     assert config.access_token_expire_minutes == 30
     assert config.refresh_token_expire_days == 7
-    assert config.auth_rate_limit_max_active_buckets is None
+    assert config.auth_rate_limit_max_active_buckets == 10_000
     assert config.auth_rate_limit_cleanup_batch_size == 500
+    assert config.auth_login_identifier_limit == 5
+    assert config.auth_login_identifier_window_seconds == 900
+    assert config.auth_refresh_session_limit == 30
+    assert config.auth_logout_client_limit == 120
     monkeypatch.setenv("DEBUG", "true")
     with pytest.raises(ValidationError, match="DEBUG") as error:
         Settings(_env_file=None)
     assert_redacted(key, str(error.value))
+
+
+def test_production_requires_rate_limit_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS", raising=False)
+    with pytest.raises(ValidationError, match="AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            debug=False,
+            secret_key=token_urlsafe(48),
+            database_url="postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira",
+            cors_origins=["https://cms.example.test"],
+        )
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    [
+        "postgresql+asyncpg://postgres:postgres@db.example.test/portfolio_cms",
+        "postgresql+asyncpg://arsira:replace-with-a-strong-password@db.example.test/arsira",
+        "postgresql+asyncpg://arsira:random-test-value@localhost/arsira",
+        "postgresql+asyncpg://arsira:random-test-value@db/arsira",
+        "sqlite:///./portfolio.db",
+    ],
+)
+def test_production_rejects_unsafe_database_urls(database_url: str) -> None:
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            debug=False,
+            secret_key=token_urlsafe(48),
+            database_url=database_url,
+            cors_origins=["https://cms.example.test"],
+            auth_rate_limit_max_active_buckets=10_000,
+        )
+
+
+def test_production_requires_explicit_database_url() -> None:
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            debug=False,
+            secret_key=token_urlsafe(48),
+            cors_origins=["https://cms.example.test"],
+            auth_rate_limit_max_active_buckets=10_000,
+        )
+
+
+def test_production_rejects_default_local_cors_origins() -> None:
+    with pytest.raises(ValidationError, match="CORS_ORIGINS"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            debug=False,
+            secret_key=token_urlsafe(48),
+            database_url="postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira",
+            auth_rate_limit_max_active_buckets=10_000,
+        )
+
+
+@pytest.mark.parametrize(
+    "cors_origins",
+    [
+        ["http://localhost:8080"],
+        ["https://*.example.test"],
+        ["https://cms.example.test/path"],
+        ["*"],
+    ],
+)
+def test_production_rejects_unsafe_cors_origins(cors_origins: list[str]) -> None:
+    with pytest.raises(ValidationError, match="CORS_ORIGINS"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            debug=False,
+            secret_key=token_urlsafe(48),
+            database_url="postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira",
+            cors_origins=cors_origins,
+            auth_rate_limit_max_active_buckets=10_000,
+        )
 
 
 def test_production_minimum_key_and_maximum_lifetimes() -> None:
@@ -92,6 +196,9 @@ def test_production_minimum_key_and_maximum_lifetimes() -> None:
         secret_key=token_urlsafe(32)[:32],
         access_token_expire_minutes=60,
         refresh_token_expire_days=30,
+        auth_rate_limit_max_active_buckets=10_000,
+        database_url="postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira",
+        cors_origins=["https://cms.example.test"],
     )
     assert config.access_token_expire_minutes == 60
     assert config.refresh_token_expire_days == 30
@@ -122,6 +229,11 @@ def test_production_overrides_local_dotenv(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(ValidationError, match="SECRET_KEY"):
         Settings(_env_file=dotenv)
     monkeypatch.setenv("SECRET_KEY", token_urlsafe(48))
+    monkeypatch.setenv("AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS", "10000")
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira"
+    )
+    monkeypatch.setenv("CORS_ORIGINS", "https://cms.example.test")
     config = Settings(_env_file=dotenv)
     assert config.app_env == "production"
     assert config.debug is False
@@ -185,7 +297,14 @@ def test_deployed_environments_fail_closed(env: str, monkeypatch: pytest.MonkeyP
     exc = error.value
     assert_redacted(key, str(exc), repr(exc), exc.json(), str(exc.errors()))
 
-    config = Settings(_env_file=None, app_env=env, secret_key=key)
+    config = Settings(
+        _env_file=None,
+        app_env=env,
+        secret_key=key,
+        auth_rate_limit_max_active_buckets=10_000,
+        database_url="postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira",
+        cors_origins=["https://cms.example.test"],
+    )
     assert config.app_env == env.strip().lower()
     assert config.debug is False
     assert_redacted(key, repr(config), str(config), config.model_dump_json())
@@ -217,6 +336,12 @@ def test_application_startup(
         environment["APP_ENV"] = env
     if with_key:
         environment["SECRET_KEY"] = token_urlsafe(48)
+        if env in {"production", "prod", "staging"}:
+            environment["AUTH_RATE_LIMIT_MAX_ACTIVE_BUCKETS"] = "10000"
+            environment["DATABASE_URL"] = (
+                "postgresql+asyncpg://arsira_test:random-test-value@db.example.test/arsira"
+            )
+            environment["CORS_ORIGINS"] = "https://cms.example.test"
     result = subprocess.run(
         [sys.executable, "-B", "-c", "from app.main import app"],
         cwd=tmp_path,
@@ -242,7 +367,11 @@ def session() -> Mock:
 
 
 @pytest.fixture
-def client(session: Mock) -> Iterator[TestClient]:
+def client(session: Mock, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    async def allow_rate_limit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("app.api.v1.auth.enforce_auth_rate_limit", allow_rate_limit)
     app = create_app()
     app.dependency_overrides[get_db_session] = lambda: session
     with TestClient(app) as test_client:

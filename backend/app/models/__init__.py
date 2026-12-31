@@ -19,6 +19,7 @@ from app.models.content import (
 )
 from app.models.media import Media
 from app.models.message import Message
+from app.models.resume import ResumeDocument
 from app.models.user import User
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "Message",
     "Project",
     "RefreshTokenRecord",
+    "ResumeDocument",
     "Service",
     "Skill",
     "Testimonial",

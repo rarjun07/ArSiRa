@@ -50,6 +50,10 @@ def session(user: User) -> Mock:
 @pytest.fixture
 def client(session: Mock, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(settings, "secret_key", token_urlsafe(48))
+    async def allow_rate_limit(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(auth, "enforce_auth_rate_limit", allow_rate_limit)
     app = create_app()
     app.dependency_overrides[get_db_session] = lambda: session
     return TestClient(app)
@@ -129,9 +133,21 @@ def test_admin_can_read_contact_messages(client: TestClient, user: User, session
     session.execute.return_value.scalars.return_value.all.return_value = []
     access, _, session_id, expires_at = session_tokens(user)
     allow_session(session, user, session_id, expires_at)
+    session.scalar.side_effect = [
+        SimpleNamespace(id=session_id, user_id=user.id, expires_at=expires_at, revoked_at=None),
+        0,
+    ]
     response = client.get("/api/v1/contact", headers=bearer(access))
     assert response.status_code == 200
-    assert response.json() == []
+    assert response.json() == {
+        "items": [],
+        "page": 1,
+        "page_size": 25,
+        "total": 0,
+        "total_pages": 0,
+        "has_next": False,
+        "has_previous": False,
+    }
 
 
 @pytest.mark.parametrize(("active", "superuser"), [(True, False), (False, True)])
@@ -141,8 +157,56 @@ def test_login_requires_active_superuser(
     user.is_active = active
     user.is_superuser = superuser
     response = login(client, user)
-    assert response.status_code == 403
-    assert set(response.json()) == {"detail"}
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Incorrect username or password."}
+
+
+def test_login_does_not_disclose_account_existence_or_role(
+    client: TestClient, user: User
+) -> None:
+    user.is_superuser = False
+    known_non_admin = login(client, user)
+    unknown_user = client.post(
+        "/api/v1/auth/login",
+        json={"username": "does-not-exist", "password": token_urlsafe(24)},
+    )
+    assert known_non_admin.status_code == unknown_user.status_code == 401
+    assert known_non_admin.json() == unknown_user.json() == {
+        "detail": "Incorrect username or password."
+    }
+
+
+def test_auth_endpoints_stop_before_auth_work_when_limited(
+    client: TestClient,
+    user: User,
+    session: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    async def reject(endpoint, _request, identity=None):
+        from fastapi import HTTPException
+
+        calls.append((endpoint, identity))
+        raise HTTPException(status_code=429, detail="Too many authentication requests.")
+
+    monkeypatch.setattr(auth, "enforce_auth_rate_limit", reject)
+    password = token_urlsafe(24)
+    user.hashed_password = hash_password(password)
+    assert (
+        client.post(
+            "/api/v1/auth/login", json={"username": user.username, "password": password}
+        ).status_code
+        == 429
+    )
+    access, refresh, session_id, _ = session_tokens(user)
+    assert (
+        client.post("/api/v1/auth/refresh", json={"refresh_token": refresh}).status_code == 429
+    )
+    assert client.post("/api/v1/auth/logout", headers=bearer(access)).status_code == 429
+    assert [endpoint for endpoint, _ in calls] == ["login", "refresh", "logout"]
+    assert calls[1][1] == str(session_id)
+    session.execute.assert_not_called()
 
 
 def test_demotion_blocks_existing_tokens(

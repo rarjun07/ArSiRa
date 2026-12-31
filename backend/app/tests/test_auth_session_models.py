@@ -29,7 +29,9 @@ from scripts.verify_migrations import (
 
 BASELINE = "0001_initial_schema"
 AUTH_REVISION = "0003_auth_rate_limit_buckets"
-REVISION = "0004_rate_limit_window_identity"
+WINDOW_REVISION = "0004_rate_limit_window_identity"
+ABOUT_REVISION = "0005_about_singleton"
+REVISION = "0006_resume_documents"
 DAY = timedelta(days=1)
 
 
@@ -276,7 +278,9 @@ def test_upgrade_downgrade_reupgrade_preserves_users(postgres, migrated):
     config = Config(str(BACKEND / "alembic.ini"))
     scripts = ScriptDirectory.from_config(config)
     assert scripts.get_heads() == [REVISION]
-    assert scripts.get_revision(REVISION).down_revision == AUTH_REVISION
+    assert scripts.get_revision(REVISION).down_revision == ABOUT_REVISION
+    assert scripts.get_revision(ABOUT_REVISION).down_revision == WINDOW_REVISION
+    assert scripts.get_revision(WINDOW_REVISION).down_revision == AUTH_REVISION
     url = database_url(root, "initialized")
     with patch.dict(os.environ, ALEMBIC_DATABASE_URL=url.render_as_string()):
         command.upgrade(config, BASELINE)
@@ -288,7 +292,10 @@ def test_upgrade_downgrade_reupgrade_preserves_users(postgres, migrated):
         assert upgraded == schema_dump(binaries, root, "migrated")
         assert asyncio.run(existing_user(root)) == {**original, "auth_version": 0}
 
-        with pytest.raises(NotImplementedError, match="safe rollback requires separate review"):
+        with pytest.raises(
+            NotImplementedError,
+            match="Removing the About singleton invariant requires separate review",
+        ):
             command.downgrade(config, BASELINE)
         assert schema_dump(binaries, root, "initialized") == upgraded
         assert asyncio.run(existing_user(root)) == {**original, "auth_version": 0}
@@ -334,8 +341,7 @@ def test_window_identity_migration_backfills_existing_buckets(postgres):
 
         asyncio.run(insert_legacy_bucket())
 
-        command.upgrade(config, REVISION)
-        command.check(config)
+        command.upgrade(config, WINDOW_REVISION)
 
     async def fetch_backfilled_bucket():
         conn = await connect(root, "rate_window_backfill")
@@ -349,3 +355,10 @@ def test_window_identity_migration_backfills_existing_buckets(postgres):
 
     row = asyncio.run(fetch_backfilled_bucket())
     assert row["window_seconds"] == 60
+
+    with patch.dict(os.environ, ALEMBIC_DATABASE_URL=url.render_as_string()):
+        command.upgrade(config, REVISION)
+        command.check(config)
+
+    row_after_head = asyncio.run(fetch_backfilled_bucket())
+    assert row_after_head["window_seconds"] == 60

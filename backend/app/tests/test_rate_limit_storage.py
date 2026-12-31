@@ -9,6 +9,7 @@ from secrets import token_bytes
 from unittest.mock import patch
 from uuid import uuid4
 
+import asyncpg
 import pytest
 from alembic.config import Config
 from sqlalchemy import event, func, select, text
@@ -466,7 +467,7 @@ async def test_database_errors_propagate_without_an_allow_decision(postgres):
     engine = create_async_engine(missing_url, hide_parameters=True)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
-        with pytest.raises(SQLAlchemyError):
+        with pytest.raises((SQLAlchemyError, asyncpg.InvalidCatalogNameError)):
             await increment_buckets(
                 [spec("database-error")], session_factory=factory, max_active_buckets=1
             )

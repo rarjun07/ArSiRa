@@ -1,11 +1,15 @@
+import asyncio
+import logging
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.auth import bearer_scheme, get_current_admin_user
+from app.api.dependencies.pagination import PaginationParams, get_pagination
+from app.api.write_operations import write_response
 from app.db.session import get_db_session
 from app.models.content import (
     About,
@@ -56,11 +60,15 @@ from app.schemas.content import (
     TestimonialUpdate,
     update_payload,
 )
+from app.schemas.pagination import PageResponse, paginated_response
+from app.services.resume_pdf import fetch_google_drive_pdf, google_drive_file_id
 
 router = APIRouter(tags=["content"])
+logger = logging.getLogger(__name__)
 
 SessionDep = Annotated[AsyncSession, Depends(get_db_session)]
 AdminDep = Annotated[User, Depends(get_current_admin_user)]
+PaginationDep = Annotated[PaginationParams, Depends(get_pagination)]
 
 
 async def can_view_drafts(
@@ -89,25 +97,44 @@ def not_found(resource: str) -> HTTPException:
     )
 
 
-def conflict(resource: str) -> HTTPException:
-    return HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail=f"{resource} could not be saved because a unique value already exists.",
-    )
-
-
-async def save_with_unique_check(operation: Any, session: AsyncSession, resource: str) -> Any:
-    try:
-        return await operation
-    except IntegrityError as exc:
-        await session.rollback()
-        raise conflict(resource) from exc
+async def get_about_record(session: AsyncSession) -> About | None:
+    result = await session.execute(select(About).order_by(About.id).limit(2))
+    records = list(result.scalars().all())
+    if len(records) > 1:
+        logger.error("About singleton integrity violation: multiple records exist.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="About content is unavailable because of a data-integrity issue.",
+        )
+    return records[0] if records else None
 
 
 @router.get("/about", response_model=AboutResponse | None)
 async def get_about(session: SessionDep) -> About | None:
-    records = await list_records(session, About, order_by=About.id)
-    return records[0] if records else None
+    return await get_about_record(session)
+
+
+@router.get("/about/resume.pdf", response_class=Response)
+async def get_about_resume_pdf(session: SessionDep, download: bool = Query(default=False)) -> Response:
+    """Serve the configured public Drive resume as actual PDF bytes for PDF.js."""
+    about = await get_about_record(session)
+    file_id = google_drive_file_id(about.resume_url) if about and about.resume_url else None
+    if file_id is None:
+        raise HTTPException(status_code=404, detail="Resume PDF is unavailable.")
+    try:
+        data = await asyncio.to_thread(fetch_google_drive_pdf, file_id)
+    except ValueError:
+        raise HTTPException(status_code=503, detail="Resume PDF is temporarily unavailable.") from None
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'{"attachment" if download else "inline"}; filename="resume.pdf"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Access-Control-Expose-Headers": "Content-Length",
+        },
+    )
 
 
 @router.put("/about", response_model=AboutResponse)
@@ -115,17 +142,31 @@ async def upsert_about(
     payload: AboutCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> About:
-    records = await list_records(session, About, order_by=About.id)
+) -> Response:
+    record = await get_about_record(session)
     data = update_payload(payload)
-    if records:
-        return await update_record(session, records[0], data)
-    return await create_record(session, About, data)
+    if record is not None:
+        return await write_response(
+            update_record(session, record, data), session, "About", response_model=AboutResponse
+        )
+    return await write_response(
+        create_record(session, About, data),
+        session,
+        "About",
+        response_model=AboutResponse,
+    )
 
 
-@router.get("/skills", response_model=list[SkillResponse])
-async def list_skills(session: SessionDep) -> list[Skill]:
-    return await list_records(session, Skill, order_by=Skill.display_order)
+@router.get("/skills", response_model=PageResponse[SkillResponse])
+async def list_skills(session: SessionDep, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_records(
+        session,
+        Skill,
+        order_by=Skill.display_order,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get("/skills/{skill_id}", response_model=SkillResponse)
@@ -141,11 +182,13 @@ async def create_skill(
     payload: SkillCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Skill:
-    return await save_with_unique_check(
+) -> Response:
+    return await write_response(
         create_record(session, Skill, payload.model_dump()),
         session,
         "Skill",
+        response_model=SkillResponse,
+        status_code=status.HTTP_201_CREATED,
     )
 
 
@@ -155,14 +198,15 @@ async def update_skill(
     payload: SkillUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Skill:
+) -> Response:
     skill = await get_record(session, Skill, skill_id)
     if skill is None:
         raise not_found("Skill")
-    return await save_with_unique_check(
+    return await write_response(
         update_record(session, skill, update_payload(payload)),
         session,
         "Skill",
+        response_model=SkillResponse,
     )
 
 
@@ -175,15 +219,22 @@ async def delete_skill(
     skill = await get_record(session, Skill, skill_id)
     if skill is None:
         raise not_found("Skill")
-    await delete_record(session, skill)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.get("/projects", response_model=list[ProjectResponse], openapi_extra=OPTIONAL_AUTH)
-async def list_projects(session: SessionDep, drafts: DraftAccess) -> list[Project]:
-    return await list_visible_records(
-        session, Project, order_by=Project.display_order, include_drafts=drafts
+    return await write_response(
+        delete_record(session, skill), session, "Skill", status_code=status.HTTP_204_NO_CONTENT
     )
+
+
+@router.get("/projects", response_model=PageResponse[ProjectResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_projects(session: SessionDep, drafts: DraftAccess, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_visible_records(
+        session,
+        Project,
+        order_by=Project.display_order,
+        include_drafts=drafts,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get("/projects/{project_id}", response_model=ProjectResponse, openapi_extra=OPTIONAL_AUTH)
@@ -199,11 +250,13 @@ async def create_project(
     payload: ProjectCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Project:
-    return await save_with_unique_check(
+) -> Response:
+    return await write_response(
         create_record(session, Project, payload.model_dump()),
         session,
         "Project",
+        response_model=ProjectResponse,
+        status_code=status.HTTP_201_CREATED,
     )
 
 
@@ -213,14 +266,15 @@ async def update_project(
     payload: ProjectUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Project:
+) -> Response:
     project = await get_record(session, Project, project_id)
     if project is None:
         raise not_found("Project")
-    return await save_with_unique_check(
+    return await write_response(
         update_record(session, project, update_payload(payload)),
         session,
         "Project",
+        response_model=ProjectResponse,
     )
 
 
@@ -233,15 +287,22 @@ async def delete_project(
     project = await get_record(session, Project, project_id)
     if project is None:
         raise not_found("Project")
-    await delete_record(session, project)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.get("/blogs", response_model=list[BlogResponse], openapi_extra=OPTIONAL_AUTH)
-async def list_blogs(session: SessionDep, drafts: DraftAccess) -> list[Blog]:
-    return await list_visible_records(
-        session, Blog, order_by=Blog.created_at.desc(), include_drafts=drafts
+    return await write_response(
+        delete_record(session, project), session, "Project", status_code=status.HTTP_204_NO_CONTENT
     )
+
+
+@router.get("/blogs", response_model=PageResponse[BlogResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_blogs(session: SessionDep, drafts: DraftAccess, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_visible_records(
+        session,
+        Blog,
+        order_by=Blog.created_at.desc(),
+        include_drafts=drafts,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get("/blogs/{blog_id}", response_model=BlogResponse, openapi_extra=OPTIONAL_AUTH)
@@ -257,11 +318,13 @@ async def create_blog(
     payload: BlogCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Blog:
-    return await save_with_unique_check(
+) -> Response:
+    return await write_response(
         create_record(session, Blog, payload.model_dump()),
         session,
         "Blog",
+        response_model=BlogResponse,
+        status_code=status.HTTP_201_CREATED,
     )
 
 
@@ -271,14 +334,15 @@ async def update_blog(
     payload: BlogUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Blog:
+) -> Response:
     blog = await get_record(session, Blog, blog_id)
     if blog is None:
         raise not_found("Blog")
-    return await save_with_unique_check(
+    return await write_response(
         update_record(session, blog, update_payload(payload)),
         session,
         "Blog",
+        response_model=BlogResponse,
     )
 
 
@@ -291,13 +355,21 @@ async def delete_blog(
     blog = await get_record(session, Blog, blog_id)
     if blog is None:
         raise not_found("Blog")
-    await delete_record(session, blog)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return await write_response(
+        delete_record(session, blog), session, "Blog", status_code=status.HTTP_204_NO_CONTENT
+    )
 
 
-@router.get("/experience", response_model=list[ExperienceResponse])
-async def list_experience(session: SessionDep) -> list[Experience]:
-    return await list_records(session, Experience, order_by=Experience.display_order)
+@router.get("/experience", response_model=PageResponse[ExperienceResponse])
+async def list_experience(session: SessionDep, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_records(
+        session,
+        Experience,
+        order_by=Experience.display_order,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get("/experience/{experience_id}", response_model=ExperienceResponse)
@@ -313,8 +385,14 @@ async def create_experience(
     payload: ExperienceCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Experience:
-    return await create_record(session, Experience, payload.model_dump())
+) -> Response:
+    return await write_response(
+        create_record(session, Experience, payload.model_dump()),
+        session,
+        "Experience",
+        response_model=ExperienceResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
 
 
 @router.put("/experience/{experience_id}", response_model=ExperienceResponse)
@@ -323,11 +401,16 @@ async def update_experience(
     payload: ExperienceUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Experience:
+) -> Response:
     experience = await get_record(session, Experience, experience_id)
     if experience is None:
         raise not_found("Experience")
-    return await update_record(session, experience, update_payload(payload))
+    return await write_response(
+        update_record(session, experience, update_payload(payload)),
+        session,
+        "Experience",
+        response_model=ExperienceResponse,
+    )
 
 
 @router.delete("/experience/{experience_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -339,12 +422,24 @@ async def delete_experience(
     experience = await get_record(session, Experience, experience_id)
     if experience is None:
         raise not_found("Experience")
-    await delete_record(session, experience)
+    return await write_response(
+        delete_record(session, experience),
+        session,
+        "Experience",
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
 
 
-@router.get("/education", response_model=list[EducationResponse])
-async def list_education(session: SessionDep) -> list[Education]:
-    return await list_records(session, Education, order_by=Education.display_order)
+@router.get("/education", response_model=PageResponse[EducationResponse])
+async def list_education(session: SessionDep, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_records(
+        session,
+        Education,
+        order_by=Education.display_order,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get("/education/{education_id}", response_model=EducationResponse)
@@ -360,8 +455,14 @@ async def create_education(
     payload: EducationCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Education:
-    return await create_record(session, Education, payload.model_dump())
+) -> Response:
+    return await write_response(
+        create_record(session, Education, payload.model_dump()),
+        session,
+        "Education",
+        response_model=EducationResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
 
 
 @router.put("/education/{education_id}", response_model=EducationResponse)
@@ -370,11 +471,16 @@ async def update_education(
     payload: EducationUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Education:
+) -> Response:
     education = await get_record(session, Education, education_id)
     if education is None:
         raise not_found("Education")
-    return await update_record(session, education, update_payload(payload))
+    return await write_response(
+        update_record(session, education, update_payload(payload)),
+        session,
+        "Education",
+        response_model=EducationResponse,
+    )
 
 
 @router.delete("/education/{education_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -382,19 +488,29 @@ async def delete_education(
     education_id: int,
     session: SessionDep,
     _current_user: AdminDep,
-) -> None:
+) -> Response:
     education = await get_record(session, Education, education_id)
     if education is None:
         raise not_found("Education")
-    await delete_record(session, education)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.get("/certificates", response_model=list[CertificateResponse], openapi_extra=OPTIONAL_AUTH)
-async def list_certificates(session: SessionDep, drafts: DraftAccess) -> list[Certificate]:
-    return await list_visible_records(
-        session, Certificate, order_by=Certificate.display_order, include_drafts=drafts
+    return await write_response(
+        delete_record(session, education),
+        session,
+        "Education",
+        status_code=status.HTTP_204_NO_CONTENT,
     )
+
+
+@router.get("/certificates", response_model=PageResponse[CertificateResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_certificates(session: SessionDep, drafts: DraftAccess, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_visible_records(
+        session,
+        Certificate,
+        order_by=Certificate.display_order,
+        include_drafts=drafts,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get(
@@ -418,8 +534,14 @@ async def create_certificate(
     payload: CertificateCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Certificate:
-    return await create_record(session, Certificate, payload.model_dump())
+) -> Response:
+    return await write_response(
+        create_record(session, Certificate, payload.model_dump()),
+        session,
+        "Certificate",
+        response_model=CertificateResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
 
 
 @router.put("/certificates/{certificate_id}", response_model=CertificateResponse)
@@ -428,11 +550,16 @@ async def update_certificate(
     payload: CertificateUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Certificate:
+) -> Response:
     certificate = await get_record(session, Certificate, certificate_id)
     if certificate is None:
         raise not_found("Certificate")
-    return await update_record(session, certificate, update_payload(payload))
+    return await write_response(
+        update_record(session, certificate, update_payload(payload)),
+        session,
+        "Certificate",
+        response_model=CertificateResponse,
+    )
 
 
 @router.delete("/certificates/{certificate_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -444,15 +571,25 @@ async def delete_certificate(
     certificate = await get_record(session, Certificate, certificate_id)
     if certificate is None:
         raise not_found("Certificate")
-    await delete_record(session, certificate)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.get("/testimonials", response_model=list[TestimonialResponse], openapi_extra=OPTIONAL_AUTH)
-async def list_testimonials(session: SessionDep, drafts: DraftAccess) -> list[Testimonial]:
-    return await list_visible_records(
-        session, Testimonial, order_by=Testimonial.display_order, include_drafts=drafts
+    return await write_response(
+        delete_record(session, certificate),
+        session,
+        "Certificate",
+        status_code=status.HTTP_204_NO_CONTENT,
     )
+
+
+@router.get("/testimonials", response_model=PageResponse[TestimonialResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_testimonials(session: SessionDep, drafts: DraftAccess, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_visible_records(
+        session,
+        Testimonial,
+        order_by=Testimonial.display_order,
+        include_drafts=drafts,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get(
@@ -480,8 +617,14 @@ async def create_testimonial(
     payload: TestimonialCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Testimonial:
-    return await create_record(session, Testimonial, payload.model_dump())
+) -> Response:
+    return await write_response(
+        create_record(session, Testimonial, payload.model_dump()),
+        session,
+        "Testimonial",
+        response_model=TestimonialResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
 
 
 @router.put("/testimonials/{testimonial_id}", response_model=TestimonialResponse)
@@ -490,11 +633,16 @@ async def update_testimonial(
     payload: TestimonialUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Testimonial:
+) -> Response:
     testimonial = await get_record(session, Testimonial, testimonial_id)
     if testimonial is None:
         raise not_found("Testimonial")
-    return await update_record(session, testimonial, update_payload(payload))
+    return await write_response(
+        update_record(session, testimonial, update_payload(payload)),
+        session,
+        "Testimonial",
+        response_model=TestimonialResponse,
+    )
 
 
 @router.delete("/testimonials/{testimonial_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -506,15 +654,25 @@ async def delete_testimonial(
     testimonial = await get_record(session, Testimonial, testimonial_id)
     if testimonial is None:
         raise not_found("Testimonial")
-    await delete_record(session, testimonial)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.get("/services", response_model=list[ServiceResponse], openapi_extra=OPTIONAL_AUTH)
-async def list_services(session: SessionDep, drafts: DraftAccess) -> list[Service]:
-    return await list_visible_records(
-        session, Service, order_by=Service.display_order, include_drafts=drafts
+    return await write_response(
+        delete_record(session, testimonial),
+        session,
+        "Testimonial",
+        status_code=status.HTTP_204_NO_CONTENT,
     )
+
+
+@router.get("/services", response_model=PageResponse[ServiceResponse], openapi_extra=OPTIONAL_AUTH)
+async def list_services(session: SessionDep, drafts: DraftAccess, pagination: PaginationDep) -> dict[str, Any]:
+    items, total = await list_visible_records(
+        session,
+        Service,
+        order_by=Service.display_order,
+        include_drafts=drafts,
+        page=pagination.page,
+        page_size=pagination.page_size,
+    )
+    return paginated_response(items, page=pagination.page, page_size=pagination.page_size, total=total)
 
 
 @router.get("/services/{service_id}", response_model=ServiceResponse, openapi_extra=OPTIONAL_AUTH)
@@ -530,11 +688,13 @@ async def create_service(
     payload: ServiceCreate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Service:
-    return await save_with_unique_check(
+) -> Response:
+    return await write_response(
         create_record(session, Service, payload.model_dump()),
         session,
         "Service",
+        response_model=ServiceResponse,
+        status_code=status.HTTP_201_CREATED,
     )
 
 
@@ -544,14 +704,15 @@ async def update_service(
     payload: ServiceUpdate,
     session: SessionDep,
     _current_user: AdminDep,
-) -> Service:
+) -> Response:
     service = await get_record(session, Service, service_id)
     if service is None:
         raise not_found("Service")
-    return await save_with_unique_check(
+    return await write_response(
         update_record(session, service, update_payload(payload)),
         session,
         "Service",
+        response_model=ServiceResponse,
     )
 
 
@@ -564,5 +725,6 @@ async def delete_service(
     service = await get_record(session, Service, service_id)
     if service is None:
         raise not_found("Service")
-    await delete_record(session, service)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return await write_response(
+        delete_record(session, service), session, "Service", status_code=status.HTTP_204_NO_CONTENT
+    )
