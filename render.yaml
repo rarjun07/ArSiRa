@@ -49,6 +49,10 @@ services:
     rootDir: portfolio
     buildCommand: npm ci && npm run build
     staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /resume
+        destination: /index.html
     envVars:
       - key: VITE_API_BASE_URL
         value: https://portfolio-cms-api-8ulj.onrender.com/api/v1

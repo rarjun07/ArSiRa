@@ -1,6 +1,7 @@
+from collections.abc import Sequence
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.base import Base
@@ -13,12 +14,22 @@ async def list_records(
     model: type[ModelType],
     *,
     order_by: Any | None = None,
-) -> list[ModelType]:
+    filters: Sequence[Any] = (),
+    page: int,
+    page_size: int,
+) -> tuple[list[ModelType], int]:
+    count_query = select(func.count()).select_from(model)
     query: Select[tuple[ModelType]] = select(model)
-    if order_by is not None:
-        query = query.order_by(order_by)
-    result = await session.execute(query)
-    return list(result.scalars().all())
+    if filters:
+        count_query = count_query.where(*filters)
+        query = query.where(*filters)
+    total = await session.scalar(count_query)
+    if order_by is None:
+        query = query.order_by(model.id)
+    else:
+        query = query.order_by(order_by, model.id)
+    result = await session.execute(query.limit(page_size).offset((page - 1) * page_size))
+    return list(result.scalars().all()), int(total or 0)
 
 
 async def get_record(
@@ -34,9 +45,10 @@ async def create_record(
     model: type[ModelType],
     data: dict[str, Any],
 ) -> ModelType:
+    """Add, flush, and refresh a record without committing the caller's transaction."""
     record = model(**data)
     session.add(record)
-    await session.commit()
+    await session.flush()
     await session.refresh(record)
     return record
 
@@ -46,13 +58,15 @@ async def update_record(
     record: ModelType,
     data: dict[str, Any],
 ) -> ModelType:
+    """Apply, flush, and refresh an update without committing the caller's transaction."""
     for field, value in data.items():
         setattr(record, field, value)
-    await session.commit()
+    await session.flush()
     await session.refresh(record)
     return record
 
 
 async def delete_record(session: AsyncSession, record: ModelType) -> None:
+    """Flush a deletion without committing the caller's transaction."""
     await session.delete(record)
-    await session.commit()
+    await session.flush()
